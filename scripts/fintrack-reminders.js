@@ -1,7 +1,204 @@
 const fs = require('fs');
 
+function dateInTimezone(date, timeZone) {
+  return date.toLocaleDateString('en-CA', { timeZone });
+}
+
+function getDateKey(value) {
+  if (typeof value !== 'string' || !value) return null;
+  const datePart = value.slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(datePart) ? datePart : null;
+}
+
+function addDays(dateKey, days) {
+  const date = new Date(`${dateKey}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function evaluateFilterRule(item, rule, todayStr) {
+  const field = rule.field;
+  const operator = rule.operator;
+  const value = rule.value;
+  const itemVal = item[field] === undefined || item[field] === null ? '' : item[field];
+
+  const textOps = [
+    'contains', 'does_not_contain', 'equals', 'not_equals', 'starts_with',
+    'is_empty', 'is_not_empty',
+  ];
+  if (textOps.includes(operator) && field !== 'tags') {
+    const strVal = String(itemVal).toLowerCase();
+    const strCmp = String(value || '').toLowerCase();
+    switch (operator) {
+      case 'contains': return strVal.includes(strCmp);
+      case 'does_not_contain': return !strVal.includes(strCmp);
+      case 'equals': return strVal === strCmp;
+      case 'not_equals': return strVal !== strCmp;
+      case 'starts_with': return strVal.startsWith(strCmp);
+      case 'is_empty': return strVal === '';
+      case 'is_not_empty': return strVal !== '';
+      default: return false;
+    }
+  }
+
+  if (['is_any_of', 'is_none_of'].includes(operator)) {
+    const values = Array.isArray(value)
+      ? value
+      : typeof value === 'string'
+        ? value.split(',').map((entry) => entry.trim()).filter(Boolean)
+        : [value];
+    const matches = values.includes(String(itemVal));
+    return operator === 'is_any_of' ? matches : !matches;
+  }
+
+  const numericOperators = ['greater_than', 'less_than', 'gte', 'lte', 'is_between'];
+  if (
+    numericOperators.includes(operator) ||
+    (['equals', 'not_equals'].includes(operator) && typeof itemVal === 'number')
+  ) {
+    const number = parseFloat(itemVal) || 0;
+    switch (operator) {
+      case 'equals': return number === (parseFloat(value) || 0);
+      case 'not_equals': return number !== (parseFloat(value) || 0);
+      case 'greater_than': return number > (parseFloat(value) || 0);
+      case 'less_than': return number < (parseFloat(value) || 0);
+      case 'gte': return number >= (parseFloat(value) || 0);
+      case 'lte': return number <= (parseFloat(value) || 0);
+      case 'is_between':
+        return Array.isArray(value) && value.length === 2 &&
+          number >= parseFloat(value[0]) && number <= parseFloat(value[1]);
+      default: return false;
+    }
+  }
+
+  const dateOperators = [
+    'is_before', 'is_after', 'is_overdue', 'is_in_next_n_days',
+  ];
+  if (
+    dateOperators.includes(operator) ||
+    (['equals', 'is_between'].includes(operator) &&
+      ['nextDue', 'startDate', 'lastPaidDate'].includes(field))
+  ) {
+    const itemDate = getDateKey(itemVal);
+    if (!itemDate) return false;
+
+    switch (operator) {
+      case 'equals': return itemDate === getDateKey(value);
+      case 'is_before': return itemDate < getDateKey(value);
+      case 'is_after': return itemDate > getDateKey(value);
+      case 'is_between': {
+        if (!Array.isArray(value) || value.length !== 2) return false;
+        const start = getDateKey(value[0]);
+        const end = getDateKey(value[1]);
+        return Boolean(start && end && itemDate >= start && itemDate <= end);
+      }
+      case 'is_overdue': return itemDate < todayStr;
+      case 'is_in_next_n_days': {
+        const days = parseInt(value, 10) || 0;
+        return itemDate >= todayStr && itemDate <= addDays(todayStr, days);
+      }
+      default: return false;
+    }
+  }
+
+  if (field === 'tags') {
+    const tags = Array.isArray(itemVal) ? itemVal : [];
+    const compareTags = Array.isArray(value)
+      ? value
+      : typeof value === 'string'
+        ? value.split(',').map((entry) => entry.trim()).filter(Boolean)
+        : value
+          ? [value]
+          : [];
+
+    switch (operator) {
+      case 'contains_any': return compareTags.some((tag) => tags.includes(tag));
+      case 'contains_all':
+        return compareTags.length > 0 && compareTags.every((tag) => tags.includes(tag));
+      case 'contains_none': return !compareTags.some((tag) => tags.includes(tag));
+      case 'is_empty': return tags.length === 0;
+      case 'is_not_empty': return tags.length > 0;
+      default: return false;
+    }
+  }
+
+  return false;
+}
+
+function filterItems(items, data, todayStr = dateInTimezone(new Date(), 'Asia/Kolkata')) {
+  const filters = data.filters || {};
+  const searchQuery = filters.searchQuery || data.searchQuery || '';
+  const activeFilters = Array.isArray(filters.activeFilters)
+    ? filters.activeFilters
+    : Array.isArray(data.activeFilters)
+      ? data.activeFilters
+      : [];
+  const advancedFilter = filters.advancedFilter || data.advancedFilter;
+  const query = searchQuery.trim().toLowerCase();
+
+  return items.filter((item) => {
+    if (
+      advancedFilter &&
+      advancedFilter.enabled &&
+      Array.isArray(advancedFilter.rules) &&
+      advancedFilter.rules.length > 0
+    ) {
+      const matchesRuleSet = advancedFilter.conjunction === 'OR'
+        ? advancedFilter.rules.some((rule) => evaluateFilterRule(item, rule, todayStr))
+        : advancedFilter.rules.every((rule) => evaluateFilterRule(item, rule, todayStr));
+      if (!matchesRuleSet) return false;
+    }
+
+    if (
+      activeFilters.length > 0 &&
+      (!Array.isArray(item.tags) || !item.tags.some((tag) => activeFilters.includes(tag)))
+    ) return false;
+
+    if (query) {
+      const name = (item.name || '').toLowerCase();
+      const category = (item.category || '').toLowerCase();
+      if (!name.includes(query) && !category.includes(query)) return false;
+    }
+
+    return true;
+  });
+}
+
+async function fetchFintrackData() {
+  const restUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const restToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const key = process.env.UPSTASH_REDIS_KEY;
+  if (!restUrl || !restToken || !key) {
+    throw new Error('Missing required Upstash Redis environment variables.');
+  }
+
+  const endpoint = `${restUrl.trim().replace(/\/+$/, '')}/get/${encodeURIComponent(key.trim())}`;
+  const response = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${restToken.trim()}` },
+  });
+  if (!response.ok) {
+    throw new Error(`Upstash Redis fetch failed with HTTP ${response.status}`);
+  }
+
+  const responseData = await response.json();
+  if (!responseData || typeof responseData !== 'object' || !('result' in responseData)) {
+    throw new Error('Upstash Redis returned an invalid state response.');
+  }
+  if (responseData.result === null) {
+    throw new Error(`No Fintrack data found in Upstash Redis key "${key.trim()}".`);
+  }
+  if (typeof responseData.result !== 'string') {
+    throw new Error('Upstash Redis returned an invalid application state.');
+  }
+
+  const data = JSON.parse(responseData.result);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Upstash Redis returned invalid application state.');
+  }
+  return data;
+}
+
 async function run() {
-  const PANTRY_URL = process.env.PANTRY_BASKET_URL;
   const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
   const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 
@@ -70,16 +267,12 @@ async function run() {
   };
 
   try {
-    if (!PANTRY_URL || !TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-      throw new Error("Missing required environment variables.");
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+      throw new Error("Missing required Telegram environment variables.");
     }
 
-    console.log("Fetching Fintrack data from Pantry...");
-    const response = await fetch(PANTRY_URL);
-    if (!response.ok) {
-      throw new Error(`Pantry fetch failed with HTTP ${response.status}`);
-    }
-    const data = await response.json();
+    console.log("Fetching Fintrack data from Upstash Redis...");
+    const data = await fetchFintrackData();
 
     const activeItems = data.activeItems || [];
     const oneTimeItems = data.oneTimeItems || [];
@@ -87,11 +280,13 @@ async function run() {
 
     // Date Logic in IST
     const now = new Date();
-    todayStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    todayStr = dateInTimezone(now, 'Asia/Kolkata');
     const todayDate = new Date(todayStr); // UTC Midnight of the local date
     dayOfWeek = now.toLocaleDateString('en-US', { timeZone: 'Asia/Kolkata', weekday: 'long' });
 
     console.log(`Processing for Today (IST): ${todayStr} (${dayOfWeek})`);
+    const filteredActiveItems = filterItems(activeItems, data, todayStr);
+    const filteredOneTimeItems = filterItems(oneTimeItems, data, todayStr);
 
     const daysDiff = (dateStr) => {
       const d = new Date(dateStr);
@@ -125,8 +320,8 @@ async function run() {
       }
     };
 
-    activeItems.forEach(item => processItem(item, false));
-    oneTimeItems.forEach(item => processItem(item, true));
+    filteredActiveItems.forEach(item => processItem(item, false));
+    filteredOneTimeItems.forEach(item => processItem(item, true));
 
     console.log(`Processed ${totalItemsProcessed} uncleared items.`);
     console.log(`Due Today: ${dueToday.length}, Upcoming next 2 days: ${upcoming.length}, Overdue: ${overdue.length}`);
@@ -189,11 +384,13 @@ async function run() {
     process.exit(0);
 
   } catch (err) {
-    if (err.message !== 'Missing required environment variables.') { console.error('Error executing reminder workflow:', err); } else { console.error('Error: ' + err.message); }
+    console.error('Error executing reminder workflow:', err);
     dispatchStatus = `Error - ${err.message}`;
     writeSummary();
     process.exit(1);
   }
 }
 
-run();
+module.exports = { evaluateFilterRule, filterItems, fetchFintrackData };
+
+if (require.main === module) run();
