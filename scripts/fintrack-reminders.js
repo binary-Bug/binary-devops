@@ -125,15 +125,57 @@ function evaluateFilterRule(item, rule, todayStr) {
   return false;
 }
 
-function filterItems(items, data, todayStr = dateInTimezone(new Date(), 'Asia/Kolkata')) {
+function getConfiguredFilters(data) {
   const filters = data.filters || {};
-  const searchQuery = filters.searchQuery || data.searchQuery || '';
-  const activeFilters = Array.isArray(filters.activeFilters)
-    ? filters.activeFilters
-    : Array.isArray(data.activeFilters)
-      ? data.activeFilters
-      : [];
-  const advancedFilter = filters.advancedFilter || data.advancedFilter;
+  return {
+    searchQuery: filters.searchQuery || data.searchQuery || '',
+    activeFilters: Array.isArray(filters.activeFilters)
+      ? filters.activeFilters
+      : Array.isArray(data.activeFilters)
+        ? data.activeFilters
+        : [],
+    advancedFilter: filters.advancedFilter || data.advancedFilter,
+  };
+}
+
+function getAppliedFiltersSummary(data) {
+  const { searchQuery, activeFilters, advancedFilter } = getConfiguredFilters(data);
+  const escapeHtml = (value) => String(value)
+    .replace(/\s+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const applied = [];
+
+  if (searchQuery.trim()) {
+    applied.push(`Search: <code>${escapeHtml(searchQuery.trim())}</code>`);
+  }
+  if (activeFilters.length > 0) {
+    applied.push(`Tags: <code>${escapeHtml(activeFilters.join(', '))}</code>`);
+  }
+  if (advancedFilter && advancedFilter.enabled &&
+      Array.isArray(advancedFilter.rules) && advancedFilter.rules.length > 0) {
+    const conjunction = advancedFilter.conjunction === 'OR' ? 'OR' : 'AND';
+    const rules = advancedFilter.rules.map((rule) => {
+      const field = rule.field || 'field';
+      const operator = String(rule.operator || 'matches').replace(/_/g, ' ');
+      const value = Array.isArray(rule.value)
+        ? rule.value.join(', ')
+        : rule.value === undefined || rule.value === null
+          ? ''
+          : String(rule.value);
+      return escapeHtml(`${field} ${operator}${value ? ` ${value}` : ''}`);
+    });
+    applied.push(`Advanced (${conjunction}): <code>${rules.join('; ')}</code>`);
+  }
+
+  return applied.length > 0
+    ? `Applied and respected: ${applied.join('; ')}`
+    : 'None (all eligible commitments considered)';
+}
+
+function filterItems(items, data, todayStr = dateInTimezone(new Date(), 'Asia/Kolkata')) {
+  const { searchQuery, activeFilters, advancedFilter } = getConfiguredFilters(data);
   const query = searchQuery.trim().toLowerCase();
 
   return items.filter((item) => {
@@ -208,12 +250,17 @@ async function run() {
   let overdue = [];
   let dayOfWeek = '';
   let todayStr = '';
+  let cloudStorageStatus = 'Not checked';
+  let filtersSummary = 'Unavailable (cloud state not loaded)';
   let runTimeStr = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
 
   // Helper to write to Github Step Summary
   const writeSummary = () => {
     let md = `## 🔔 Fintrack Pro Reminders Run Report\n\n`;
     md += `**Run Time (IST):** ${runTimeStr}\n`;
+    md += `**Cloud Storage:** Upstash Redis\n`;
+    md += `**Cloud Storage Status:** ${cloudStorageStatus}\n`;
+    md += `**Filters Applied:** ${filtersSummary}\n`;
     md += `**Telegram Dispatch Status:** ${dispatchStatus}\n\n`;
 
     const totalTriggered = dueToday.length + upcoming.length + (dayOfWeek === 'Monday' ? overdue.length : 0);
@@ -272,7 +319,10 @@ async function run() {
     }
 
     console.log("Fetching Fintrack data from Upstash Redis...");
+    cloudStorageStatus = 'Connecting';
     const data = await fetchFintrackData();
+    cloudStorageStatus = 'Connected';
+    filtersSummary = getAppliedFiltersSummary(data);
 
     const activeItems = data.activeItems || [];
     const oneTimeItems = data.oneTimeItems || [];
@@ -385,12 +435,18 @@ async function run() {
 
   } catch (err) {
     console.error('Error executing reminder workflow:', err);
+    if (cloudStorageStatus === 'Connecting') cloudStorageStatus = 'Failed';
     dispatchStatus = `Error - ${err.message}`;
     writeSummary();
     process.exit(1);
   }
 }
 
-module.exports = { evaluateFilterRule, filterItems, fetchFintrackData };
+module.exports = {
+  evaluateFilterRule,
+  filterItems,
+  fetchFintrackData,
+  getAppliedFiltersSummary,
+};
 
 if (require.main === module) run();
